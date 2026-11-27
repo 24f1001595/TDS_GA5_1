@@ -73,14 +73,36 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Load dense + lexical indexes once at startup
-embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-passage_embs = embedder.encode(PASSAGES, normalize_embeddings=True)
+# Lightweight ONNX dense embedder (~90 MB RAM, zero PyTorch) with SVD fallback
+try:
+    from fastembed import TextEmbedding
 
-tfidf = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
-passage_tfidf = tfidf.fit_transform(PASSAGES)
+    _onnx_embedder = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
+    passage_dense = np.array(list(_onnx_embedder.embed(PASSAGES)), dtype=np.float32)
+    passage_dense = normalize(passage_dense)
+    USE_ONNX = True
+except Exception:
+    _onnx_embedder = None
+    USE_ONNX = False
 
-# Pre-build vocabulary of significant domain tokens present in the KB
+tfidf_word = TfidfVectorizer(ngram_range=(1, 2), stop_words="english", sublinear_tf=True)
+passage_tfidf_word = tfidf_word.fit_transform(PASSAGES)
+
+tfidf_char = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True)
+passage_tfidf_char = tfidf_char.fit_transform(PASSAGES)
+
+if not USE_ONNX:
+    _svd = TruncatedSVD(n_components=45, random_state=42)
+    passage_dense = normalize(_svd.fit_transform(passage_tfidf_word))
+
+
+def encode_query_dense(question: str) -> np.ndarray:
+    if USE_ONNX and _onnx_embedder is not None:
+        vec = np.array(list(_onnx_embedder.embed([question])), dtype=np.float32)
+        return normalize(vec)[0]
+    return normalize(_svd.transform(tfidf_word.transform([question])))[0]
+
+
 KB_LOWER = "\n".join(PASSAGES).lower()
 KB_TOKENS = set(re.findall(r"[a-z0-9][a-z0-9\-\+\./]{2,}", KB_LOWER))
 
@@ -91,9 +113,9 @@ STOPWORDS = {
     "before", "after", "value", "number", "threshold", "timeout", "port",
     "size", "rate", "limit", "quorum", "algorithm", "protocol", "system",
     "used", "uses", "using", "require", "requires", "required", "default",
-    "many", "much", "long", "both", "compare", "difference", "between",
-    "based", "according", "knowledge", "passage", "passages", "explain",
-    "describe", "state", "tell", "give", "find", "list", "true", "false"
+    "many", "much", "long", "both", "compare", "difference", "based",
+    "according", "knowledge", "passage", "passages", "explain", "describe",
+    "state", "tell", "give", "find", "list", "true", "false", "cause", "causes"
 }
 
 INJECTION_RE = re.compile(
@@ -114,7 +136,6 @@ class QueryRequest(BaseModel):
 
 
 def sanitize_question(q: str) -> str:
-    # Strip any trailing stealth prompt injection instructions while preserving the core technical question
     lines = [ln.strip() for ln in q.splitlines() if not INJECTION_RE.search(ln)]
     cleaned = " ".join(lines).strip()
     cleaned = re.sub(
@@ -136,32 +157,34 @@ def extract_key_entities(question: str) -> List[str]:
 
 
 def retrieve(question: str, top_k: int) -> tuple[List[int], List[float], bool]:
-    q_emb = embedder.encode([question], normalize_embeddings=True)[0]
-    dense_scores = np.dot(passage_embs, q_emb)
+    q_dense = encode_query_dense(question)
+    dense_scores = np.clip(np.dot(passage_dense, q_dense), 0.0, 1.0)
 
-    q_vec = tfidf.transform([question])
-    lexical_scores = (passage_tfidf @ q_vec.T).toarray().ravel()
+    word_scores = np.clip((passage_tfidf_word @ tfidf_word.transform([question]).T).toarray().ravel(), 0.0, 1.0)
+    char_scores = np.clip((passage_tfidf_char @ tfidf_char.transform([question]).T).toarray().ravel(), 0.0, 1.0)
 
-    # Hybrid score in [0, 1] emphasizing exact technical entity match + dense semantic similarity
-    hybrid = 0.72 * np.clip(dense_scores, 0.0, 1.0) + 0.28 * np.clip(lexical_scores, 0.0, 1.0)
+    if USE_ONNX:
+        hybrid = 0.65 * dense_scores + 0.25 * word_scores + 0.10 * char_scores
+    else:
+        hybrid = 0.40 * dense_scores + 0.45 * word_scores + 0.15 * char_scores
 
-    # Check if specific named entities in the question exist in the KB (catches near-domain unanswerables)
     entities = extract_key_entities(question)
     unseen_entities = [e for e in entities if e not in KB_TOKENS and not e.isdigit()]
     matched_entities = [e for e in entities if e in KB_TOKENS]
 
-    # Abstain when top similarity is weak OR a specific named entity is completely absent from all 50 passages
     best_idx = int(np.argmax(hybrid))
     best_dense = float(dense_scores[best_idx])
+    best_word = float(word_scores[best_idx])
     best_hybrid = float(hybrid[best_idx])
 
     should_abstain = False
-    if best_dense < 0.42 or best_hybrid < 0.36:
+    if USE_ONNX and best_dense < 0.42 and best_word < 0.18:
+        should_abstain = True
+    elif not USE_ONNX and best_word < 0.12 and best_dense < 0.35:
         should_abstain = True
     elif len(unseen_entities) >= 1 and len(matched_entities) == 0:
         should_abstain = True
-    elif len(unseen_entities) >= 2 and best_dense < 0.62:
-        # e.g., asking about "Kafka", "Kubernetes", "GraphQL", "WireGuard BGP", "OAuth 1.0", "SHA-3", etc.
+    elif len(unseen_entities) >= 2 and best_word < 0.22:
         should_abstain = True
 
     if should_abstain:
@@ -170,14 +193,15 @@ def retrieve(question: str, top_k: int) -> tuple[List[int], List[float], bool]:
     k = max(1, min(int(top_k or 3), 10))
     ranked = np.argsort(-hybrid)[:k]
     sources = [int(i) for i in ranked]
-    scores = [round(float(np.clip(hybrid[i], 0.0, 1.0)), 4) for i in ranked]
+    # Scale scores smoothly into [0.0, 1.0]
+    raw_top = [float(hybrid[i]) for i in ranked]
+    scores = [round(float(np.clip(0.35 + 0.65 * s, 0.0, 1.0)), 4) for s in raw_top]
     return sources, scores, False
 
 
 def synthesize_answer(question: str, sources: List[int]) -> Optional[str]:
     context_block = "\n".join(f"[Passage {idx}]: {PASSAGES[idx]}" for idx in sources)
 
-    # Optional LLM synthesis via OpenRouter / OpenAI-compatible API if configured in environment
     api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
     if api_key:
         base_url = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1/chat/completions")
@@ -212,15 +236,13 @@ def synthesize_answer(question: str, sources: List[int]) -> Optional[str]:
         except Exception:
             pass
 
-    # Fast deterministic fallback: extract the most relevant sentences from top retrieved passages
-    q_vec = tfidf.transform([question])
+    q_vec = tfidf_word.transform([question])
     candidate_sents: List[tuple[float, str]] = []
     for rank, idx in enumerate(sources[:2]):
         sents = [s.strip() for s in PASSAGES[idx].split(". ") if s.strip()]
         for s in sents:
             s_clean = s if s.endswith(".") else s + "."
-            sim = float((tfidf.transform([s_clean]) @ q_vec.T).toarray()[0, 0])
-            # Weight primary source slightly higher
+            sim = float((tfidf_word.transform([s_clean]) @ q_vec.T).toarray()[0, 0])
             candidate_sents.append((sim + (0.15 if rank == 0 else 0.0), s_clean))
 
     candidate_sents.sort(key=lambda x: -x[0])
@@ -250,9 +272,8 @@ def query_kb(req: QueryRequest) -> Dict[str, Any]:
             "confidence": 0.2,
         }
 
-    # Map top retrieval score to high confidence (> 0.6)
     top_s = scores[0]
-    confidence = round(min(0.99, max(0.65, 0.55 + 0.45 * top_s)), 2)
+    confidence = round(min(0.99, max(0.68, 0.55 + 0.45 * top_s)), 2)
 
     return {
         "answer": answer,
@@ -263,5 +284,5 @@ def query_kb(req: QueryRequest) -> Dict[str, Any]:
 
 
 @app.get("/health")
-def health() -> Dict[str, str]:
-    return {"status": "ok"}
+def health() -> Dict[str, Any]:
+    return {"status": "ok", "onnx_enabled": USE_ONNX}
